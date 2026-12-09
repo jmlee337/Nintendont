@@ -227,7 +227,13 @@ static u32 SlippiHandlerThread(void *arg)
 	bool currentFileOpen = false;
 	bool currentFileValid = false;
 	const bool use_usb = ConfigGetUseUSB() != 1;
-	bool mounted = use_usb ? USBStorage_IsInserted_SlippiThread() : true;
+	
+	// used only for USB
+	bool mounted = false;
+
+	// make sure the folder exists for SD
+	if (!use_usb)
+		f_mkdir_secondary_drive("/Slippi");
 
 	while (1)
 	{
