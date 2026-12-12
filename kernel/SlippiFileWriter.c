@@ -219,7 +219,6 @@ static u32 SlippiHandlerThread(void *arg)
 	static u64 memReadPos = 0;
 
 	u32 writtenByteCount = 0;
-	s32 lastFrame;
 	driveTimer = read32(HW_TIMER);
 	driveTimerSet = false;
 
@@ -321,16 +320,7 @@ static u32 SlippiHandlerThread(void *arg)
 
 			if (reader.lastReadResult.isNewGame)
 			{
-				if (currentFileValid)
-				{
-					FRESULT completeResult = completeFile(&currentFile, lastFrame, writtenByteCount);
-					if (completeResult != FR_OK)
-					{
-						dbgprintf("Slippi: failed to complete dangling file, errno: %d\r\n", completeResult);
-						break;
-					}
-					currentFileValid = false;
-				}
+				currentFileValid = false;
 				if (currentFileOpen)
 				{
 					FRESULT closeResult = f_close(&currentFile);
@@ -401,8 +391,7 @@ static u32 SlippiHandlerThread(void *arg)
 				if (reader.lastReadResult.isGameEnd)
 				{
 					dbgprintf("Completing File...\r\n");
-					lastFrame = reader.metadata.lastFrame;
-					FRESULT completeResult = completeFile(&currentFile, lastFrame, writtenByteCount);
+					FRESULT completeResult = completeFile(&currentFile, reader.metadata.lastFrame, writtenByteCount);
 					if (completeResult != FR_OK)
 					{
 						// error is logged in completeFile
