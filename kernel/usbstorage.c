@@ -84,6 +84,8 @@ distribution.
 #define GETDEVPARAMS_DESC_OFFSET	20
 #define GETDEVPARAMS_OUT_SIZE		0xC0
 
+#define TIMEOUT_MS 5000
+
 typedef struct _usbendpointdesc
 {
 	u8 bLength;
@@ -299,7 +301,7 @@ static s32 __usbstorage_reset(important_storage_data *dev)
 	s32 retval = USB_WriteCtrlMsg(dev->usb_fd, bmRequestType, USBSTORAGE_RESET, 0, dev->interface, 0, NULL);
 
 	udelay(60*1000);
-	USB_ClearHalt(dev->usb_fd, dev->ep_in);udelay(10000); //from http://www.usb.org/developers/devclass_docs/usbmassbulk_10.pdf
+	USB_ClearHalt(dev->usb_fd, dev->ep_in);udelay(10000); //from https://www.usb.org/sites/default/files/usbmassbulk_10.pdf
 	USB_ClearHalt(dev->usb_fd, dev->ep_out);udelay(10000);
 	return retval;
 }
@@ -371,6 +373,34 @@ s32 USBStorage_Startup(bool hotswap)
 
 	__inited = true;
 	return 0;
+}
+
+static bool __request_sense(important_storage_data *dev, int lun, u32 timeout)
+{
+	if (TimerDiffMs(timeout) >= TIMEOUT_MS)
+		return false;
+	u8 sense_cmd[] = {SCSI_REQUEST_SENSE, lun << 5, 0, 0, SCSI_SENSE_REPLY_SIZE, 0};
+	u8 sense_response[SCSI_SENSE_REPLY_SIZE];
+	memset(sense_response, 0, SCSI_SENSE_REPLY_SIZE);
+	return __cycle(dev, lun, sense_response, SCSI_SENSE_REPLY_SIZE, sense_cmd, 6, 0, NULL, NULL) >= 0;
+}
+
+static bool __cmd_and_autosense(important_storage_data *dev, int lun, u8 *buffer, u32 len, u8 *cb, u8 cbLen, u8 write, u8 *_status, u32 *_dataResidue, u32 timeout)
+{
+	u8 status;
+	const s32 retval = __cycle(dev, lun, buffer, len, cb, cbLen, write, &status, _dataResidue);
+	if (_status)
+		*_status = status;
+	if (retval < 0)
+		return false;
+	if (status == 2)
+	{
+		__usbstorage_reset(dev);
+		return false;
+	}
+	if (status == 1 && !__request_sense(dev, lun, timeout))
+		return false;
+	return true;
 }
 
 bool USBStorage_ReadSectors(u32 sector, u32 numSectors, void *buffer)
@@ -477,54 +507,69 @@ static u32 __find_next_endpoint(u8 *buffer,s32 size,u8 align)
 
 static bool __setValidLun(important_storage_data *dev, int max_lun)
 {
-	s32 retval;
-	int lun;
+	/**
+	 * 0: Good
+	 * 1: Command Failed
+	 * 2: Phase Error (requires reset)
+	 */
+	u8 status;
+	u32 timeout;
 
-	// max_lun is the maximum LUN index, not the number of LUNs
+	// find the correct LUN. max_lun is the maximum LUN index, not the number of LUNs
+	int lun;
+	bool found_lun = false;
 	for (lun = 0; lun <= max_lun; lun++)
 	{
 		udelay(50);
 
-		// see libogc/usbstorage.c: __usbstorage_clearerrors
-		u8 test_cmd[] = {SCSI_TEST_UNIT_READY, 0, 0, 0, 0, 0};
-		retval = __cycle(dev, lun, NULL, 0, test_cmd, 6, 0, NULL, NULL);
-		if (retval < 0)
-			continue;
-
-		u8 sense_cmd[] = {SCSI_REQUEST_SENSE, lun << 5, 0, 0, SCSI_SENSE_REPLY_SIZE, 0};
-		u8 sense_response[SCSI_SENSE_REPLY_SIZE];
-		memset(sense_response, 0, SCSI_SENSE_REPLY_SIZE);
-		retval = __cycle(dev, lun, sense_response, SCSI_SENSE_REPLY_SIZE, sense_cmd, 6, 0, NULL, NULL);
-		if (retval < 0)
-			continue;
-		u8 sense_key = sense_response[2] & 0xF;
-		if (sense_key == SCSI_SENSE_NOT_READY || sense_key == SCSI_SENSE_MEDIUM_ERROR || sense_key == SCSI_SENSE_HARDWARE_ERROR)
-			continue;
-
-		// see libogc/usbstorage.c: USBStorage_Inquiry
-		u8 inquiry_cmd[] = {SCSI_INQUIRY, lun << 5,0,0,36,0};
+		timeout = read32(HW_TIMER);
 		u8 inquiry_response[36];
-		int j;
-		for (j = 0; j < 2; j++)
+		while(true)
 		{
+			u8 test_cmd[] = {SCSI_TEST_UNIT_READY, 0, 0, 0, 0, 0};
+			if (!__cmd_and_autosense(dev, lun, NULL, 0, test_cmd, 6, 0, &status, NULL, timeout))
+				return false;
+			if (status == 1)
+				continue;
+
+			u8 inquiry_cmd[] = {SCSI_INQUIRY, lun << 5,0,0,36,0};
 			memset(inquiry_response, 0, 36);
-			retval = __cycle(dev, lun, inquiry_response, 36, inquiry_cmd, 6, 0, NULL, NULL);
-			if (retval >= 0) break;
+			if (!__cmd_and_autosense(dev, lun, inquiry_response, 36, inquiry_cmd, 6, 0, &status, NULL, timeout))
+				return false;
+			if (status == 1)
+				continue;
+			break;
 		}
 
-		// see libogc/usbstorage.c: USBStorage_ReadCapacity
-		u8 read_capacity_cmd[10] = {SCSI_READ_CAPACITY, lun << 5, 0, 0, 0, 0, 0, 0, 0, 0};
-		u32 read_capacity_response[2];
-		memset(read_capacity_response, 0, 8);
-		retval = __cycle(dev, lun, (u8*)read_capacity_response, 8, read_capacity_cmd, 10, 0, NULL, NULL);
-
-		if (retval >= 0 && read_capacity_response[0] > 0 && read_capacity_response[1] >= 512)
+		if ((*inquiry_response & 0x1f) == 0)
 		{
-			dev->sector_count = read_capacity_response[0];
-			dev->sector_size = read_capacity_response[1];
-			dev->lun = lun;
-			return true;
-		}				
+			found_lun = true;
+			break;
+		}
+	}
+	// If you don’t find anything matching, just stick with LUN 0 in case the inquiry data is wrong.
+	if (!found_lun)
+		lun = 0;
+
+	timeout = read32(HW_TIMER);
+	u32 read_capacity_response[2];
+	while(true)
+	{
+		u8 read_capacity_cmd[10] = {SCSI_READ_CAPACITY, lun << 5, 0, 0, 0, 0, 0, 0, 0, 0};
+		memset(read_capacity_response, 0, 8);
+		if (!__cmd_and_autosense(dev, lun, (u8*)read_capacity_response, 8, read_capacity_cmd, 10, 0, &status, NULL, timeout))
+			return false;
+		if (status == 1)
+			continue;
+		break;
+	}
+
+	if (read_capacity_response[0] > 0 && read_capacity_response[1] >= 512)
+	{
+		dev->sector_count = read_capacity_response[0] + 1;
+		dev->sector_size = read_capacity_response[1];
+		dev->lun = lun;
+		return true;
 	}
 	return false;
 }
