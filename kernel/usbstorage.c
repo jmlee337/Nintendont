@@ -55,9 +55,6 @@ distribution.
 #define	SCSI_WRITE_10				0x2A
 
 #define	SCSI_SENSE_REPLY_SIZE		18
-#define	SCSI_SENSE_NOT_READY		0x02
-#define	SCSI_SENSE_MEDIUM_ERROR		0x03
-#define	SCSI_SENSE_HARDWARE_ERROR	0x04
 
 #define	USB_CLASS_MASS_STORAGE		0x08
 #define	MASS_STORAGE_RBC_COMMANDS		0x01
@@ -83,6 +80,20 @@ distribution.
 
 #define GETDEVPARAMS_DESC_OFFSET	20
 #define GETDEVPARAMS_OUT_SIZE		0xC0
+
+#define SENSE_KEY_NO_SENSE 0x0
+#define SENSE_KEY_RECOVERED_ERROR 0x1
+#define SENSE_KEY_NOT_READY 0x2
+#define SENSE_KEY_ILLEGAL_REQUEST 0x5
+
+#define SCSI_SENSE_RET_SUCCEEDED 0
+#define SCSI_SENSE_RET_RETRY 1
+#define	SCSI_SENSE_RET_RESET 2
+#define SCSI_SENSE_RET_FAILURE 3
+
+#define SCSI_CMD_RET_SUCCESS 0
+#define SCSI_CMD_RET_RETRY 1
+#define SCSI_CMD_RET_FAILURE 2
 
 #define TIMEOUT_MS 5000
 
@@ -252,15 +263,11 @@ static s32 __cycle(important_storage_data *dev, u8 lun, u8 *buffer, u32 len, u8 
 		u32 _len = len;
 		retries--;
 
-		if(retval == USBSTORAGE_ETIMEDOUT)
-			break;
-
 		retval = __send_cbw(dev, lun, len, (write ? CBW_OUT:CBW_IN), cb, cbLen);
 
 		while(_len > 0 && retval >= 0)
 		{
 			u32 thisLen = _len > max_size ? max_size : _len;
-
 			if ((u32)_buffer&0x1F || !((u32)_buffer&0x10000000))
 			{
 				if(write) memcpy(transferbuffer, _buffer, thisLen);
@@ -269,22 +276,19 @@ static s32 __cycle(important_storage_data *dev, u8 lun, u8 *buffer, u32 len, u8 
 			}
 			else
 				retval = USB_WriteBlkMsg(dev->usb_fd, ep, thisLen, _buffer);
+
 			if (retval == thisLen)
 			{
 				_len -= retval;
 				_buffer += retval;
 			}
-			else if (retval != USBSTORAGE_ETIMEDOUT)
+			// TODO: correctly handle out of spec short read/write
+			else if (retval >= 0)
 				retval = USBSTORAGE_EDATARESIDUE;
 		}
 
 		if (retval >= 0)
 			retval = __read_csw(dev, &status, &dataResidue);
-
-		if (retval < 0) {
-			if (__usbstorage_reset(dev) == USBSTORAGE_ETIMEDOUT)
-				retval = USBSTORAGE_ETIMEDOUT;
-		}
 	} while (retval < 0 && retries > 0);
 
 	if(_status != NULL)
@@ -295,14 +299,22 @@ static s32 __cycle(important_storage_data *dev, u8 lun, u8 *buffer, u32 len, u8 
 	return retval;
 }
 
+// spec https://www.usb.org/sites/default/files/usbmassbulk_10.pdf
+// linux drivers/usb/storage/transport.c usb_stor_reset_common
 static s32 __usbstorage_reset(important_storage_data *dev)
 {
 	u8 bmRequestType = USB_CTRLTYPE_DIR_HOST2DEVICE | USB_CTRLTYPE_TYPE_CLASS | USB_CTRLTYPE_REC_INTERFACE;
 	s32 retval = USB_WriteCtrlMsg(dev->usb_fd, bmRequestType, USBSTORAGE_RESET, 0, dev->interface, 0, NULL);
+	if (retval < 0)
+		return retval;
+	mdelay(6000);
 
-	udelay(60*1000);
-	USB_ClearHalt(dev->usb_fd, dev->ep_in);udelay(10000); //from https://www.usb.org/sites/default/files/usbmassbulk_10.pdf
-	USB_ClearHalt(dev->usb_fd, dev->ep_out);udelay(10000);
+
+	// always do both, return failure retval if any
+	retval = USB_ClearHalt(dev->usb_fd, dev->ep_in);
+	u32 retval2 = USB_ClearHalt(dev->usb_fd, dev->ep_out);
+	if (retval >= 0)
+		retval = retval2;
 	return retval;
 }
 
@@ -374,33 +386,76 @@ s32 USBStorage_Startup(bool hotswap)
 	__inited = true;
 	return 0;
 }
-
-static bool __request_sense(important_storage_data *dev, int lun, u32 timeout)
+static u8 __cmd_and_autosense(important_storage_data *dev, int lun, u8 *buffer, u32 len, u8 *cb, u8 cbLen, u8 write, u32 *_dataResidue, u32 timeout);
+static u8 __request_sense(important_storage_data *dev, int lun, u32 timeout, u8 original_cmd)
 {
 	if (TimerDiffMs(timeout) >= TIMEOUT_MS)
-		return false;
+		return SCSI_SENSE_RET_FAILURE;
 	u8 sense_cmd[] = {SCSI_REQUEST_SENSE, lun << 5, 0, 0, SCSI_SENSE_REPLY_SIZE, 0};
 	u8 sense_response[SCSI_SENSE_REPLY_SIZE];
 	memset(sense_response, 0, SCSI_SENSE_REPLY_SIZE);
-	return __cycle(dev, lun, sense_response, SCSI_SENSE_REPLY_SIZE, sense_cmd, 6, 0, NULL, NULL) >= 0;
+	s32 retval = __cycle(dev, lun, sense_response, SCSI_SENSE_REPLY_SIZE, sense_cmd, 6, 0, NULL, NULL);
+	if (retval < 0)
+		return SCSI_SENSE_RET_FAILURE;
+	
+	u8 sense_key = sense_response[2] & 0x0f;
+	u8 asc = sense_response[12];
+	u8 ascq = sense_response[13];
+
+	if (sense_key == SENSE_KEY_NO_SENSE || sense_key == SENSE_KEY_RECOVERED_ERROR)
+		return SCSI_SENSE_RET_SUCCEEDED;
+
+	// flash media may not support START_STOP, treat this as success
+	if (original_cmd == SCSI_START_STOP && sense_key == SENSE_KEY_ILLEGAL_REQUEST)
+		return SCSI_SENSE_RET_SUCCEEDED;
+
+	// LU_NOT_READY_INITIALIZING_COMMAND_REQUIRED
+	if (sense_key == SENSE_KEY_NOT_READY && asc == 4 && ascq == 2)
+	{
+		u8 start_stop_cmd[] = {SCSI_START_STOP, lun << 5, 0, 0, 1, 0};
+		u8 scsi_cmd_ret = SCSI_CMD_RET_RETRY;
+
+		// linux kernel just tries just twice so let's do that.
+		// drivers/scsi/scsi_error.c scsi_eh_try_stu
+		int i;
+		for (i = 0; scsi_cmd_ret == SCSI_CMD_RET_RETRY && i < 2; i++)
+			scsi_cmd_ret = __cmd_and_autosense(dev, lun, NULL, 0, start_stop_cmd, 6, 0, NULL, timeout);
+		if (scsi_cmd_ret != SCSI_CMD_RET_SUCCESS)
+			return SCSI_SENSE_RET_RESET;
+	}
+
+	// TODO: any other sense results to take action on?
+	return SCSI_SENSE_RET_RETRY;
 }
 
-static bool __cmd_and_autosense(important_storage_data *dev, int lun, u8 *buffer, u32 len, u8 *cb, u8 cbLen, u8 write, u8 *_status, u32 *_dataResidue, u32 timeout)
+static u8 __cmd_and_autosense(important_storage_data *dev, int lun, u8 *buffer, u32 len, u8 *cb, u8 cbLen, u8 write, u32 *_dataResidue, u32 timeout)
 {
 	u8 status;
 	const s32 retval = __cycle(dev, lun, buffer, len, cb, cbLen, write, &status, _dataResidue);
-	if (_status)
-		*_status = status;
 	if (retval < 0)
-		return false;
+		return SCSI_CMD_RET_FAILURE;
+	if (status == 0)
+		return SCSI_CMD_RET_SUCCESS;
+	if (status == 1)
+	{
+		switch (__request_sense(dev, lun, timeout, cb[0])) {
+			case SCSI_SENSE_RET_SUCCEEDED:
+				return SCSI_CMD_RET_SUCCESS;
+			case SCSI_SENSE_RET_RETRY:
+				return SCSI_CMD_RET_RETRY;
+			case SCSI_SENSE_RET_RESET:
+				__usbstorage_reset(dev);
+			case SCSI_SENSE_RET_FAILURE:
+			default:
+				return SCSI_CMD_RET_FAILURE;
+		}
+	}
 	if (status == 2)
 	{
 		__usbstorage_reset(dev);
-		return false;
+		return SCSI_CMD_RET_FAILURE;
 	}
-	if (status == 1 && !__request_sense(dev, lun, timeout))
-		return false;
-	return true;
+	return SCSI_CMD_RET_FAILURE;
 }
 
 bool USBStorage_ReadSectors(u32 sector, u32 numSectors, void *buffer)
@@ -507,12 +562,7 @@ static u32 __find_next_endpoint(u8 *buffer,s32 size,u8 align)
 
 static bool __setValidLun(important_storage_data *dev, int max_lun)
 {
-	/**
-	 * 0: Good
-	 * 1: Command Failed
-	 * 2: Phase Error (requires reset)
-	 */
-	u8 status;
+	u8 scsi_cmd_ret;
 	u32 timeout;
 
 	// find the correct LUN. max_lun is the maximum LUN index, not the number of LUNs
@@ -527,18 +577,19 @@ static bool __setValidLun(important_storage_data *dev, int max_lun)
 		while(true)
 		{
 			u8 test_cmd[] = {SCSI_TEST_UNIT_READY, 0, 0, 0, 0, 0};
-			if (!__cmd_and_autosense(dev, lun, NULL, 0, test_cmd, 6, 0, &status, NULL, timeout))
+			scsi_cmd_ret = __cmd_and_autosense(dev, lun, NULL, 0, test_cmd, 6, 0, NULL, timeout);
+			if (scsi_cmd_ret == SCSI_CMD_RET_FAILURE)
 				return false;
-			if (status == 1)
+			if (scsi_cmd_ret == SCSI_CMD_RET_RETRY)
 				continue;
 
 			u8 inquiry_cmd[] = {SCSI_INQUIRY, lun << 5,0,0,36,0};
 			memset(inquiry_response, 0, 36);
-			if (!__cmd_and_autosense(dev, lun, inquiry_response, 36, inquiry_cmd, 6, 0, &status, NULL, timeout))
+			scsi_cmd_ret = __cmd_and_autosense(dev, lun, inquiry_response, 36, inquiry_cmd, 6, 0, NULL, timeout);
+			if (scsi_cmd_ret == SCSI_CMD_RET_FAILURE)
 				return false;
-			if (status == 1)
-				continue;
-			break;
+			if (scsi_cmd_ret == SCSI_CMD_RET_SUCCESS)
+				break;
 		}
 
 		if ((*inquiry_response & 0x1f) == 0)
@@ -557,11 +608,11 @@ static bool __setValidLun(important_storage_data *dev, int max_lun)
 	{
 		u8 read_capacity_cmd[10] = {SCSI_READ_CAPACITY, lun << 5, 0, 0, 0, 0, 0, 0, 0, 0};
 		memset(read_capacity_response, 0, 8);
-		if (!__cmd_and_autosense(dev, lun, (u8*)read_capacity_response, 8, read_capacity_cmd, 10, 0, &status, NULL, timeout))
+		scsi_cmd_ret = __cmd_and_autosense(dev, lun, (u8*)read_capacity_response, 8, read_capacity_cmd, 10, 0, NULL, timeout);
+		if (scsi_cmd_ret == SCSI_CMD_RET_FAILURE)
 			return false;
-		if (status == 1)
-			continue;
-		break;
+		if (scsi_cmd_ret == SCSI_CMD_RET_SUCCESS)
+			break;
 	}
 
 	if (read_capacity_response[0] > 0 && read_capacity_response[1] >= 512)
