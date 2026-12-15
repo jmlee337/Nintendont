@@ -49,6 +49,7 @@ distribution.
 #define	SCSI_TEST_UNIT_READY		0x00
 #define	SCSI_REQUEST_SENSE			0x03
 #define	SCSI_INQUIRY				0x12
+#define SCSI_MODE_SENSE_6			0x1A
 #define SCSI_START_STOP				0x1B
 #define	SCSI_READ_CAPACITY			0x25
 #define	SCSI_READ_10				0x28
@@ -287,9 +288,8 @@ static s32 __cycle(important_storage_data *dev, u8 lun, u8 *buffer, u32 len, u8 
 				_len -= retval;
 				_buffer += retval;
 			}
-			// TODO: correctly handle out of spec short read/write
 			else if (retval >= 0)
-				retval = USBSTORAGE_EDATARESIDUE;
+				break;
 		}
 
 		if (retval >= 0)
@@ -620,6 +620,19 @@ static bool __setValidLun(important_storage_data *dev, int max_lun)
 			return false;
 		if (scsi_cmd_ret == SCSI_CMD_RET_SUCCESS)
 			break;
+	}
+	dbgprintf("sector count: %d, sector_size: %d\n", read_capacity_response[0] + 1, read_capacity_response[1]);
+
+	timeout = read32(HW_TIMER);
+	u8 mode_sense_response[192];
+	u8 mode_sense_cmd[6] = {SCSI_MODE_SENSE_6, 0, 0x3f, 0, 192, 0};
+	memset(mode_sense_response, 0, 192);
+	scsi_cmd_ret = __cmd_and_autosense(dev, lun, mode_sense_response, 192, mode_sense_cmd, 6, 0, NULL, timeout);
+	if (scsi_cmd_ret == SCSI_CMD_RET_SUCCESS && (mode_sense_response[2] & 0x80))
+	{
+		// write-protected so we can't use it
+		// we only use this codepath for replay writing (not disk reading)
+		return false;
 	}
 
 	if (read_capacity_response[0] > 0 && read_capacity_response[1] >= 512)
