@@ -221,6 +221,11 @@ DRESULT disk_ioctl (
 			*(WORD*)buff = usb_s_size;
 	}
 
+	// we could respond to cmd == CTRL_SYNC with SYNCHRONIZE CACHE 10 but many
+	// devices break when receiving it (possibly more than would actually
+	// benefit), even after checking MODE SENSE 6 for support. FreeBSD tracks
+	// these with DA_Q_NO_SYNC_CACHE and their list is >60 devices long.
+
 	return RES_OK;
 }
 
