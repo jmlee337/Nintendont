@@ -195,7 +195,14 @@ static bool __ioctl_running = false;
 static bool __main_thread_dirty = false;
 static bool __slippi_thread_dirty = false;
 
-static u32 tunTimer = 0;
+static u32 __tun_timer_set = false;
+static u32 __tun_timer = 0;
+
+static void __set_tun_timer()
+{
+	__tun_timer = read32(HW_TIMER);
+	__tun_timer_set = true;
+}
 
 static s32 __usbstorage_reset(important_storage_data *dev);
 
@@ -301,6 +308,7 @@ static s32 __cycle(important_storage_data *dev, u8 lun, u8 *buffer, u32 len, u8 
 	if(_dataResidue != NULL)
 		*_dataResidue = dataResidue;
 
+	__set_tun_timer();
 	return retval;
 }
 
@@ -311,7 +319,12 @@ static s32 __usbstorage_reset(important_storage_data *dev)
 	u8 bmRequestType = USB_CTRLTYPE_DIR_HOST2DEVICE | USB_CTRLTYPE_TYPE_CLASS | USB_CTRLTYPE_REC_INTERFACE;
 	s32 retval = USB_WriteCtrlMsg(dev->usb_fd, bmRequestType, USBSTORAGE_RESET, 0, dev->interface, 0, NULL);
 	if (retval < 0)
+	{
+		__set_tun_timer();
 		return retval;
+	}
+
+	__tun_timer_set = false;
 	mdelay(6000);
 
 
@@ -320,6 +333,7 @@ static s32 __usbstorage_reset(important_storage_data *dev)
 	u32 retval2 = USB_ClearHalt(dev->usb_fd, dev->ep_out);
 	if (retval >= 0)
 		retval = retval2;
+	__set_tun_timer();
 	return retval;
 }
 
@@ -344,7 +358,7 @@ void USBStorage_Open()
 
 	__mounted = __mounted_device.vid != 0 || __mounted_device.pid != 0;
 	if (__mounted)
-		tunTimer = read32(HW_TIMER);
+		__set_tun_timer();
 
 	if(transferbuffer == NULL)
 		transferbuffer = (u8*)malloca(MAX_TRANSFER_SIZE_V5, 32);
@@ -470,8 +484,7 @@ bool USBStorage_ReadSectors(u32 sector, u32 numSectors, void *buffer)
 	if (!__mounted)
 		return false;
 
-	u8 status = 0;
-	s32 retval;
+	u32 length = numSectors * __mounted_device.sector_size;
 	u8 cmd[] = {
 		SCSI_READ_10,
 		__mounted_device.lun << 5,
@@ -484,13 +497,20 @@ bool USBStorage_ReadSectors(u32 sector, u32 numSectors, void *buffer)
 		numSectors,
 		0
 	};
-
-	retval = __cycle(&__mounted_device, __mounted_device.lun, buffer,  numSectors * __mounted_device.sector_size, cmd, sizeof(cmd), 0, &status, NULL);
-	if(retval > 0 && status != 0)
-		retval = USBSTORAGE_ESTATUS;
-
-	tunTimer = read32(HW_TIMER);
-	return retval >= 0;
+	u32 timeout = read32(HW_TIMER);
+	u8 scsi_cmd_ret =
+		__cmd_and_autosense(
+			&__mounted_device,
+			__mounted_device.lun,
+			buffer,
+			length,
+			cmd,
+			sizeof(cmd),
+			0,
+			NULL,
+			timeout
+		);
+	return scsi_cmd_ret == SCSI_CMD_RET_SUCCESS;
 }
 
 bool USBStorage_WriteSectors(u32 sector, u32 numSectors, const void *buffer)
@@ -498,8 +518,7 @@ bool USBStorage_WriteSectors(u32 sector, u32 numSectors, const void *buffer)
 	if (!__mounted)
 		return false;
 
-	u8 status = 0;
-	s32 retval;
+	u32 length = numSectors * __mounted_device.sector_size;
 	u8 cmd[] = {
 		SCSI_WRITE_10,
 		__mounted_device.lun << 5,
@@ -512,13 +531,20 @@ bool USBStorage_WriteSectors(u32 sector, u32 numSectors, const void *buffer)
 		numSectors,
 		0
 	};
-
-	retval = __cycle(&__mounted_device, __mounted_device.lun, (u8*)buffer, numSectors * __mounted_device.sector_size, cmd, sizeof(cmd), 1, &status, NULL);
-	if(retval > 0 && status != 0)
-		retval = USBSTORAGE_ESTATUS;
-
-	tunTimer = read32(HW_TIMER);
-	return retval >= 0;
+	u32 timeout = read32(HW_TIMER);
+	u8 scsi_cmd_ret =
+		__cmd_and_autosense(
+			&__mounted_device,
+			__mounted_device.lun,
+			(u8*)buffer,
+			length,
+			cmd,
+			sizeof(cmd),
+			1,
+			NULL,
+			timeout
+		);
+	return scsi_cmd_ret == SCSI_CMD_RET_SUCCESS;
 }
 
 void USBStorage_Close()
@@ -621,7 +647,6 @@ static bool __setValidLun(important_storage_data *dev, int max_lun)
 		if (scsi_cmd_ret == SCSI_CMD_RET_SUCCESS)
 			break;
 	}
-	dbgprintf("sector count: %d, sector_size: %d\n", read_capacity_response[0] + 1, read_capacity_response[1]);
 
 	timeout = read32(HW_TIMER);
 	u8 mode_sense_response[192];
@@ -759,7 +784,6 @@ bool __has_device_after_change()
 						usb_s_size = __mounted_device.sector_size;
 						usb_s_cnt = __mounted_device.sector_count;
 						__mounted = true;
-						tunTimer = read32(HW_TIMER);
 						return true;
 					}
 				}
@@ -798,10 +822,10 @@ void USBStorage_UpdateRegisters_MainThread(void)
 // Call periodically from only the slippi thread
 bool USBStorage_IsInserted_SlippiThread(void)
 {
-	if (__mounted && TimerDiffMs(tunTimer) >= TUN_POLL_TIME_MS)
+	if (__mounted && __tun_timer_set && TimerDiffMs(__tun_timer) >= TUN_POLL_TIME_MS)
 	{
 		__poll_test_unit_ready();
-		tunTimer = read32(HW_TIMER);
+		__set_tun_timer();
 	}
 
 	if (__slippi_thread_dirty)
