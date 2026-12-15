@@ -96,6 +96,7 @@ distribution.
 #define SCSI_CMD_RET_FAILURE 2
 
 #define TIMEOUT_MS 5000
+#define TUN_POLL_TIME_MS 2000
 
 typedef struct _usbendpointdesc
 {
@@ -192,6 +193,8 @@ extern char __ven_change_stack_addr, __ven_change_stack_size;
 static bool __ioctl_running = false;
 static bool __main_thread_dirty = false;
 static bool __slippi_thread_dirty = false;
+
+static u32 tunTimer = 0;
 
 static s32 __usbstorage_reset(important_storage_data *dev);
 
@@ -338,6 +341,8 @@ void USBStorage_Open()
 	usb_s_cnt = __mounted_device.sector_count;
 
 	__mounted = __mounted_device.vid != 0 || __mounted_device.pid != 0;
+	if (__mounted)
+		tunTimer = read32(HW_TIMER);
 
 	if(transferbuffer == NULL)
 		transferbuffer = (u8*)malloca(MAX_TRANSFER_SIZE_V5, 32);
@@ -482,6 +487,7 @@ bool USBStorage_ReadSectors(u32 sector, u32 numSectors, void *buffer)
 	if(retval > 0 && status != 0)
 		retval = USBSTORAGE_ESTATUS;
 
+	tunTimer = read32(HW_TIMER);
 	return retval >= 0;
 }
 
@@ -509,6 +515,7 @@ bool USBStorage_WriteSectors(u32 sector, u32 numSectors, const void *buffer)
 	if(retval > 0 && status != 0)
 		retval = USBSTORAGE_ESTATUS;
 
+	tunTimer = read32(HW_TIMER);
 	return retval >= 0;
 }
 
@@ -740,6 +747,7 @@ bool __has_device_after_change()
 						usb_s_size = __mounted_device.sector_size;
 						usb_s_cnt = __mounted_device.sector_count;
 						__mounted = true;
+						tunTimer = read32(HW_TIMER);
 
 						udelay(10000);
 						return true;
@@ -749,6 +757,16 @@ bool __has_device_after_change()
 		}
 	}
 	return false;
+}
+
+void __poll_test_unit_ready()
+{
+	if (!__mounted)
+		return;
+
+  u32 timeout = read32(HW_TIMER);
+	u8 test_cmd[] = {SCSI_TEST_UNIT_READY, 0, 0, 0, 0, 0};
+	__cmd_and_autosense(&__mounted_device, __mounted_device.lun, NULL, 0, test_cmd, 6, 0, NULL, timeout);
 }
 
 // Call periodically from only the main thread
@@ -770,12 +788,15 @@ void USBStorage_UpdateRegisters_MainThread(void)
 // Call periodically from only the slippi thread
 bool USBStorage_IsInserted_SlippiThread(void)
 {
+	if (__mounted && TimerDiffMs(tunTimer) >= TUN_POLL_TIME_MS)
+	{
+		__poll_test_unit_ready();
+		tunTimer = read32(HW_TIMER);
+	}
+
 	if (__slippi_thread_dirty)
 	{
 		bool retval = __has_device_after_change();
-
-		// if (!retval) dbgprintf("USBStorage: device removed, fd: %d\n", __mounted_device.usb_fd);
-
 		__slippi_thread_dirty = false;
 		return retval;
 	}
