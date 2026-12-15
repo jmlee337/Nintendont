@@ -268,6 +268,8 @@ static s32 __cycle(important_storage_data *dev, u8 lun, u8 *buffer, u32 len, u8 
 
 		retval = __send_cbw(dev, lun, len, (write ? CBW_OUT:CBW_IN), cb, cbLen);
 
+		// linux kernel inserts a delay here for a very small handful of devices (US_FL_GO_SLOW)
+		// in my opinion it's not worth tracking their list
 		while(_len > 0 && retval >= 0)
 		{
 			u32 thisLen = _len > max_size ? max_size : _len;
@@ -577,8 +579,6 @@ static bool __setValidLun(important_storage_data *dev, int max_lun)
 	bool found_lun = false;
 	for (lun = 0; lun <= max_lun; lun++)
 	{
-		udelay(50);
-
 		timeout = read32(HW_TIMER);
 		u8 inquiry_response[36];
 		while(true)
@@ -650,7 +650,6 @@ bool __has_device_after_change()
 		for (i = 0; i < num_attached_devices; i++)
 		{
 			if (AttachedDevices[i].device_id == __mounted_device.usb_fd) {
-				udelay(50);
 				return true;
 			}
 		}
@@ -748,8 +747,6 @@ bool __has_device_after_change()
 						usb_s_cnt = __mounted_device.sector_count;
 						__mounted = true;
 						tunTimer = read32(HW_TIMER);
-
-						udelay(10000);
 						return true;
 					}
 				}
