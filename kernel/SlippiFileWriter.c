@@ -222,7 +222,6 @@ static u32 SlippiHandlerThread(void *arg)
 	driveTimer = read32(HW_TIMER);
 	driveTimerSet = false;
 
-	bool failedToMount = false;
 	bool currentFileOpen = false;
 	bool currentFileValid = false;
 	const bool use_usb = ConfigGetUseUSB() != 1;
@@ -249,21 +248,17 @@ static u32 SlippiHandlerThread(void *arg)
 					f_mount_char(NULL, "usb:", 1);
 				}
 
-				failedToMount = false;
 				currentFileOpen = false;
 				currentFileValid = false;
 				mounted = false;
 				continue;
 			}
-			else if (!mounted && !failedToMount)
+			else if (!mounted)
 			{
 				FRESULT mountResult = f_mount_char(devices[1], "usb:", 1);
 				if (mountResult != FR_OK)
 				{
 					dbgprintf("Slippi: failed to mount usb, errno: %d\r\n", mountResult);
-
-					// only attempt to mount once, user can retry by re-inserting the device.
-					failedToMount = true;
 					continue;
 				}
 
@@ -272,9 +267,6 @@ static u32 SlippiHandlerThread(void *arg)
 				if (mkdirResult != FR_OK && mkdirResult != FR_EXIST)
 				{
 					dbgprintf("Slippi: failed to mkdir: /Slippi, errno: %d\r\n", mkdirResult);
-
-					// only attempt to mount once, user can retry by re-inserting the device.
-					failedToMount = true;
 					continue;
 				}
 
