@@ -599,19 +599,25 @@ bool USBStorage_ReadSectors(u32 sector, u32 numSectors, void *buffer)
 		0
 	};
 	u32 timeout = read32(HW_TIMER);
-	u8 scsi_cmd_ret =
-		__cmd_and_autosense(
-			&__mounted_device,
-			__mounted_device.lun,
-			buffer,
-			length,
-			cmd,
-			sizeof(cmd),
-			0,
-			NULL,
-			timeout
-		);
-	return scsi_cmd_ret == SCSI_CMD_RET_SUCCESS;
+	while (true)
+	{
+		u8 scsi_cmd_ret =
+			__cmd_and_autosense(
+				&__mounted_device,
+				__mounted_device.lun,
+				buffer,
+				length,
+				cmd,
+				sizeof(cmd),
+				0,
+				NULL,
+				timeout
+			);
+		if (scsi_cmd_ret == SCSI_CMD_RET_FAILURE)
+			return false;
+		if (scsi_cmd_ret == SCSI_CMD_RET_SUCCESS)
+			return true;
+	}
 }
 
 bool USBStorage_WriteSectors(u32 sector, u32 numSectors, const void *buffer)
@@ -633,19 +639,25 @@ bool USBStorage_WriteSectors(u32 sector, u32 numSectors, const void *buffer)
 		0
 	};
 	u32 timeout = read32(HW_TIMER);
-	u8 scsi_cmd_ret =
-		__cmd_and_autosense(
-			&__mounted_device,
-			__mounted_device.lun,
-			(u8*)buffer,
-			length,
-			cmd,
-			sizeof(cmd),
-			1,
-			NULL,
-			timeout
-		);
-	return scsi_cmd_ret == SCSI_CMD_RET_SUCCESS;
+	while (true)
+	{
+		u8 scsi_cmd_ret =
+			__cmd_and_autosense(
+				&__mounted_device,
+				__mounted_device.lun,
+				(u8*)buffer,
+				length,
+				cmd,
+				sizeof(cmd),
+				1,
+				NULL,
+				timeout
+			);
+		if (scsi_cmd_ret == SCSI_CMD_RET_FAILURE)
+			return false;
+		if (scsi_cmd_ret == SCSI_CMD_RET_SUCCESS)
+			return true;
+	}
 }
 
 void USBStorage_Close()
