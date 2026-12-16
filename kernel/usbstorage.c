@@ -516,9 +516,7 @@ static u8 __request_sense(important_storage_data *dev, int lun, u32 timeout, u8 
 		// flash media may not support START_STOP, treat this as success
 		if (original_cmd == SCSI_START_STOP)
 			return SCSI_SENSE_RET_SUCCEEDED;
-		
-		// TODO: if original_cmd == READ_10 || WRITE_10 && asc == 0x20 && ascq == 0x00
-		// switch to using READ_6/WRITE_6?
+
 		return SCSI_SENSE_RET_FAILURE;
 	}
 
@@ -702,6 +700,9 @@ static bool __setValidLun(important_storage_data *dev, int max_lun)
 {
 	u8 scsi_cmd_ret;
 	u32 timeout;
+	
+	u32 sector_count;
+	u32 sector_size;
 
 	// find the correct LUN. max_lun is the maximum LUN index, not the number of LUNs
 	int lun;
@@ -751,6 +752,15 @@ static bool __setValidLun(important_storage_data *dev, int max_lun)
 			break;
 	}
 
+	sector_count = read_capacity_response[0] + 1;
+	sector_size = read_capacity_response[1];
+	// require at least 512 byte sectors and greater than 32MB capacity
+	// 32MB may not be being big enough to record a whole doubles set
+	// and bigger drives are extremely unlikely to require READ/WRITE (6)
+	// instead of (10)
+	if (sector_size < 512 || sector_count * sector_size <= (1 << 25))
+		return false;
+
 	timeout = read32(HW_TIMER);
 	u8 mode_sense_response[192];
 	u8 mode_sense_cmd[6] = {SCSI_MODE_SENSE_6, 0, 0x3f, 0, 192, 0};
@@ -763,14 +773,10 @@ static bool __setValidLun(important_storage_data *dev, int max_lun)
 		return false;
 	}
 
-	if (read_capacity_response[0] > 0 && read_capacity_response[1] >= 512)
-	{
-		dev->sector_count = read_capacity_response[0] + 1;
-		dev->sector_size = read_capacity_response[1];
-		dev->lun = lun;
-		return true;
-	}
-	return false;
+	dev->sector_count = sector_count;
+	dev->sector_size = sector_size;
+	dev->lun = lun;
+	return true;
 }
 
 // see libogc/usbstorage.c: __usbstorage_IsInserted
