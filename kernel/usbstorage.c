@@ -232,14 +232,19 @@ static s32 __send_cbw(important_storage_data *dev, u8 lun, u32 len, u8 flags, co
 	return retval;
 }
 
-static s32 __read_csw(important_storage_data *dev, u8 *status, u32 *dataResidue)
+static s32 __read_csw(important_storage_data *dev, u8 *status, u32 *dataResidue, s32 *actualLength)
 {
 	s32 retval = USBSTORAGE_OK;
 	u32 signature, tag, _dataResidue, _status;
 
 	retval = USB_WriteBlkMsg(dev->usb_fd, dev->ep_in, CSW_SIZE, cbw_buffer);
-	if(retval > 0 && retval != CSW_SIZE) return USBSTORAGE_ESHORTREAD;
-	else if(retval < 0) return retval;
+	if (retval < 0)
+		return retval;
+
+	if (actualLength != NULL)
+		*actualLength = retval;
+	if(retval != CSW_SIZE)
+		return USBSTORAGE_ESHORTREAD;
 
 	signature = bswap32(read32(((u32)cbw_buffer)));
 	tag = bswap32(read32(((u32)cbw_buffer)+4));
@@ -258,58 +263,76 @@ static s32 __read_csw(important_storage_data *dev, u8 *status, u32 *dataResidue)
 	return USBSTORAGE_OK;
 }
 
-static s32 __cycle(important_storage_data *dev, u8 lun, u8 *buffer, u32 len, u8 *cb, u8 cbLen, u8 write, u8 *_status, u32 *_dataResidue)
+// if returns false, follow with __usbstorage_reset
+static bool __cycle(important_storage_data *dev, u8 lun, u8 *buffer, u32 len, u8 *cb, u8 cbLen, u8 write, u8 *_status, u32 *_dataResidue)
 {
 	s32 retval = USBSTORAGE_OK;
 
 	u8 status=0;
 	u32 dataResidue = 0;
+	s32 cswActualLength = 0;
 	u32 max_size = MAX_TRANSFER_SIZE_V5;
 	u8 ep = write ? dev->ep_out : dev->ep_in;
-	s8 retries = USBSTORAGE_CYCLE_RETRIES + 1;
 
-	do
+	u8 *_buffer = buffer;
+	u32 _len = len;
+
+	retval = __send_cbw(dev, lun, len, (write ? CBW_OUT:CBW_IN), cb, cbLen);
+	if (retval < 0)
+		goto out;
+
+	// linux kernel inserts a delay here for a very small handful of devices
+	// (US_FL_GO_SLOW) in my opinion it's not worth tracking their list
+	while(_len > 0 && retval >= 0)
 	{
-		u8 *_buffer = buffer;
-		u32 _len = len;
-		retries--;
-
-		retval = __send_cbw(dev, lun, len, (write ? CBW_OUT:CBW_IN), cb, cbLen);
-
-		// linux kernel inserts a delay here for a very small handful of devices (US_FL_GO_SLOW)
-		// in my opinion it's not worth tracking their list
-		while(_len > 0 && retval >= 0)
+		u32 thisLen = _len > max_size ? max_size : _len;
+		if ((u32)_buffer&0x1F || !((u32)_buffer&0x10000000))
 		{
-			u32 thisLen = _len > max_size ? max_size : _len;
-			if ((u32)_buffer&0x1F || !((u32)_buffer&0x10000000))
-			{
-				if(write) memcpy(transferbuffer, _buffer, thisLen);
-				retval = USB_WriteBlkMsg(dev->usb_fd, ep, thisLen, transferbuffer);
-				if (!write && retval > 0) memcpy(_buffer, transferbuffer, retval);
-			}
-			else
-				retval = USB_WriteBlkMsg(dev->usb_fd, ep, thisLen, _buffer);
-
-			if (retval == thisLen)
-			{
-				_len -= retval;
-				_buffer += retval;
-			}
-			else if (retval >= 0)
-				break;
+			if(write) memcpy(transferbuffer, _buffer, thisLen);
+			retval = USB_WriteBlkMsg(dev->usb_fd, ep, thisLen, transferbuffer);
+			if (!write && retval > 0) memcpy(_buffer, transferbuffer, retval);
 		}
+		else
+			retval = USB_WriteBlkMsg(dev->usb_fd, ep, thisLen, _buffer);
 
-		if (retval >= 0)
-			retval = __read_csw(dev, &status, &dataResidue);
-	} while (retval < 0 && retries > 0);
+		if (retval == thisLen)
+		{
+			_len -= retval;
+			_buffer += retval;
+		}
+		else if (retval >= 0)
+			break;
+	}
+	// retval < 0 *might* mean STALL so let's try clear halt
+	if (retval < 0 && USB_ClearHalt(dev->usb_fd, ep) < 0)
+		goto out;
+
+	retval = __read_csw(dev, &status, &dataResidue, &cswActualLength);
+
+	// Some broken devices add unnecessary zero-length packets to the end of
+	// their data transfers.  Such packets show up as 0-length CSWs. If we
+	// encounter such a thing, try to read the CSW again.
+	// linux drivers/usb/storage/transport.c usb_stor_Bulk_transport
+	if (retval == USBSTORAGE_ESHORTWRITE && cswActualLength == 0)
+		retval = __read_csw(dev, &status, &dataResidue, NULL);
+	
+	if (retval < 0)
+	{
+		// again, retval < 0 *might* mean STALL so let's try clear halt
+		if (USB_ClearHalt(dev->usb_fd, dev->ep_in) < 0)
+			goto out;
+
+		retval = __read_csw(dev, &status, &dataResidue, NULL);
+	}
 
 	if(_status != NULL)
 		*_status = status;
 	if(_dataResidue != NULL)
 		*_dataResidue = dataResidue;
 
+out:
 	__set_tun_timer();
-	return retval;
+	return retval >= 0;
 }
 
 // spec https://www.usb.org/sites/default/files/usbmassbulk_10.pdf
@@ -415,9 +438,8 @@ static u8 __request_sense(important_storage_data *dev, int lun, u32 timeout, u8 
 	u8 sense_cmd[] = {SCSI_REQUEST_SENSE, lun << 5, 0, 0, SCSI_SENSE_REPLY_SIZE, 0};
 	u8 sense_response[SCSI_SENSE_REPLY_SIZE];
 	memset(sense_response, 0, SCSI_SENSE_REPLY_SIZE);
-	s32 retval = __cycle(dev, lun, sense_response, SCSI_SENSE_REPLY_SIZE, sense_cmd, 6, 0, NULL, NULL);
-	if (retval < 0)
-		return SCSI_SENSE_RET_FAILURE;
+	if (!__cycle(dev, lun, sense_response, SCSI_SENSE_REPLY_SIZE, sense_cmd, 6, 0, NULL, NULL))
+		return SCSI_SENSE_RET_RESET;
 	
 	u8 sense_key = sense_response[2] & 0x0f;
 	u8 asc = sense_response[12];
@@ -452,9 +474,11 @@ static u8 __request_sense(important_storage_data *dev, int lun, u32 timeout, u8 
 static u8 __cmd_and_autosense(important_storage_data *dev, int lun, u8 *buffer, u32 len, u8 *cb, u8 cbLen, u8 write, u32 *_dataResidue, u32 timeout)
 {
 	u8 status;
-	const s32 retval = __cycle(dev, lun, buffer, len, cb, cbLen, write, &status, _dataResidue);
-	if (retval < 0)
+	if (!__cycle(dev, lun, buffer, len, cb, cbLen, write, &status, _dataResidue))
+	{
+		__usbstorage_reset(dev);
 		return SCSI_CMD_RET_FAILURE;
+	}
 	if (status == 0)
 		return SCSI_CMD_RET_SUCCESS;
 	if (status == 1)
