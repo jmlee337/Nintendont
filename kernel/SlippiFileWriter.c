@@ -360,7 +360,7 @@ static u32 SlippiHandlerThread(void *arg)
 				if (replaysLED)
 					flashLED();
 				memReadPos += reader.lastReadResult.bytesRead;
-				break;
+				continue;
 			}
 
 			// Always seek first in case there was a previous failure with partial write
@@ -378,40 +378,42 @@ static u32 SlippiHandlerThread(void *arg)
 				dbgprintf("Slippi: failed to write data, errno: %d\r\n", writeResult);
 				break;
 			}
-			else
+
+			if (reader.lastReadResult.isGameEnd)
 			{
-				// Only increment mem read position when the write fully succeeds
-				memReadPos += wrote;
-				writtenByteCount += wrote;
-
-				if (reader.lastReadResult.isGameEnd)
+				FRESULT completeResult = completeFile(&currentFile, reader.metadata.lastFrame, writtenByteCount);
+				if (completeResult != FR_OK)
 				{
-					dbgprintf("Completing File...\r\n");
-					FRESULT completeResult = completeFile(&currentFile, reader.metadata.lastFrame, writtenByteCount);
-					if (completeResult != FR_OK)
-					{
-						// error is logged in completeFile
-						break;
-					}
-
-					currentFileValid = false;
-					FRESULT closeResult = f_close(&currentFile);
-					if (closeResult != FR_OK)
-					{
-						dbgprintf("Slippi: failed to close completed file, errno: %d\r\n", closeResult);
-					}
-					else
-					{
-						currentFileOpen = false;
-						if (replaysLED)
-							flashLED();
-					}
-
+					// error is logged in completeFile
 					break;
 				}
-				else if (replaysLED)
-					flashLED();
+				currentFileValid = false;
+
+				FRESULT closeResult = f_close(&currentFile);
+				if (closeResult != FR_OK)
+				{
+					dbgprintf("Slippi: failed to close completed file, errno: %d\r\n", closeResult);
+					break;
+				}
+				currentFileOpen = false;
+				dbgprintf("File completed\r\n");
 			}
+			else
+			{
+				FRESULT syncResult = f_sync(&currentFile);
+				if (syncResult != FR_OK)
+				{
+					dbgprintf("Slippi: failed to sync, errno: %d\r\n", syncResult);
+					break;
+				}
+			}
+
+			// only move on from this position after successful sync/close
+			memReadPos += wrote;
+			writtenByteCount += wrote;
+			
+			if (replaysLED)
+				flashLED();
 		}
 	}
 
