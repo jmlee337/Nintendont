@@ -71,7 +71,7 @@ void SlippiFileWriterShutdown()
 	thread_cancel(Slippi_Thread, 0);
 }
 
-void flashLED()
+static void flashLED()
 {
 	driveTimer = read32(HW_TIMER);
 	if (!driveTimerSet)
@@ -93,7 +93,7 @@ struct tm
 };
 extern struct tm *gmtime(u32 *time);
 
-char *generateFileName()
+static char *generateFileName()
 {
 	// // Add game start time
 	// u8 dateTimeStrLength = sizeof "20171015T095717";
@@ -115,7 +115,7 @@ char *generateFileName()
 	return pathStr;
 }
 
-FRESULT writeHeader(FIL *file)
+static FRESULT writeHeader(FIL *file)
 {
 	u8 header[] = {'{', 'U', 3, 'r', 'a', 'w', '[', '$', 'U', '#', 'l', 0, 0, 0, 0};
 
@@ -123,7 +123,7 @@ FRESULT writeHeader(FIL *file)
 	return f_write(file, header, sizeof(header), &wrote);
 }
 
-FRESULT completeFile(FIL *file, s32 lastFrame, u32 writtenByteCount)
+static FRESULT completeFile(FIL *file, s32 lastFrame, u32 writtenByteCount)
 {
 	u8 footer[FOOTER_BUFFER_LENGTH];
 	u32 writePos = 0;
