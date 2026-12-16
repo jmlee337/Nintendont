@@ -352,6 +352,7 @@ static s32 __usbstorage_reset(important_storage_data *dev)
 	}
 
 	__tun_timer_set = false;
+	// TODO: can we preempt this delay and short circuit if unplug?
 	mdelay(6000);
 
 

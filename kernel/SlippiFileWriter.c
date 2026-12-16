@@ -279,6 +279,10 @@ static u32 SlippiHandlerThread(void *arg)
 				continue;
 		}
 
+		// TODO: we need a recovery procedure for FRESULT != FR_OK:
+		// - close file (may also fail)
+		// - remount volume
+		// - reopen file
 		while (1)
 		{
 			// Read from memory and write to file
