@@ -82,10 +82,14 @@ distribution.
 #define GETDEVPARAMS_DESC_OFFSET	20
 #define GETDEVPARAMS_OUT_SIZE		0xC0
 
-#define SENSE_KEY_NO_SENSE 0x0
-#define SENSE_KEY_RECOVERED_ERROR 0x1
-#define SENSE_KEY_NOT_READY 0x2
-#define SENSE_KEY_ILLEGAL_REQUEST 0x5
+#define SENSE_KEY_NO_SENSE			0x0
+#define SENSE_KEY_RECOVERED_ERROR	0x1
+#define SENSE_KEY_NOT_READY			0x2
+#define SENSE_KEY_MEDIUM_ERROR		0x3
+#define SENSE_KEY_ILLEGAL_REQUEST	0x5
+#define SENSE_KEY_UNIT_ATTENTION	0x6
+#define SENSE_KEY_ABORTED_COMMAND	0xB
+#define SENSE_KEY_COMPLETED			0xF
 
 #define SCSI_SENSE_RET_SUCCEEDED 0
 #define SCSI_SENSE_RET_RETRY 1
@@ -445,30 +449,105 @@ static u8 __request_sense(important_storage_data *dev, int lun, u32 timeout, u8 
 	u8 asc = sense_response[12];
 	u8 ascq = sense_response[13];
 
+	// for sense handling, try to match linux kernel
+	// drivers/scsi/scsi_error.c scsi_check_sense
+	// drivers/scsi/scsi_lib.c scsi_io_completion_action
 	if (sense_key == SENSE_KEY_NO_SENSE || sense_key == SENSE_KEY_RECOVERED_ERROR)
 		return SCSI_SENSE_RET_SUCCEEDED;
 
-	// flash media may not support START_STOP, treat this as success
-	if (original_cmd == SCSI_START_STOP && sense_key == SENSE_KEY_ILLEGAL_REQUEST)
-		return SCSI_SENSE_RET_SUCCEEDED;
-
-	// LU_NOT_READY_INITIALIZING_COMMAND_REQUIRED
-	if (sense_key == SENSE_KEY_NOT_READY && asc == 4 && ascq == 2)
+	if (sense_key == SENSE_KEY_NOT_READY)
 	{
-		u8 start_stop_cmd[] = {SCSI_START_STOP, lun << 5, 0, 0, 1, 0};
-		u8 scsi_cmd_ret = SCSI_CMD_RET_RETRY;
+		// LU_NOT_READY
+		if (asc == 0x04)
+		{
+			// LU_NOT_READY_INITIALIZING_COMMAND_REQUIRED
+			if (ascq == 0x02)
+			{
+				u8 start_stop_cmd[] = {SCSI_START_STOP, lun << 5, 0, 0, 1, 0};
+				u8 scsi_cmd_ret = SCSI_CMD_RET_RETRY;
 
-		// linux kernel just tries just twice so let's do that.
-		// drivers/scsi/scsi_error.c scsi_eh_try_stu
-		int i;
-		for (i = 0; scsi_cmd_ret == SCSI_CMD_RET_RETRY && i < 2; i++)
-			scsi_cmd_ret = __cmd_and_autosense(dev, lun, NULL, 0, start_stop_cmd, 6, 0, NULL, timeout);
-		if (scsi_cmd_ret != SCSI_CMD_RET_SUCCESS)
-			return SCSI_SENSE_RET_RESET;
+				// linux kernel just tries just twice so let's do that.
+				// drivers/scsi/scsi_error.c scsi_eh_try_stu
+				int i;
+				for (i = 0; scsi_cmd_ret == SCSI_CMD_RET_RETRY && i < 2; i++)
+					scsi_cmd_ret = __cmd_and_autosense(dev, lun, NULL, 0, start_stop_cmd, 6, 0, NULL, timeout);
+				if (scsi_cmd_ret != SCSI_CMD_RET_SUCCESS)
+					return SCSI_SENSE_RET_RESET;
+			}
+
+			switch (ascq)
+			{
+				case 0x01: // LU_IS_IN_PROCESS_OF_BECOMING_READY
+				case 0x04: // LU_NOT_READY_FORMAT_IN_PROGRESS
+				case 0x05: // LU_NOT_READY_REBUILD_IN_PROGRESS
+				case 0x06: // LU_NOT_READY_RECALCULATION_IN_PROGRESS
+				case 0x07: // LU_NOT_READY_OP_IN_PROGRESS
+				case 0x08: // LU_NOT_READY_LONG_WRITE_IN_PROGRESS
+				case 0x09: // LU_NOT_READY_SELFTEST_IN_PROGRESS
+				case 0x0A: // LU_NOT_ACCESSIBLE_ASYMMETRIC_ACCESS_STATE_TRANSITION
+				case 0x11: // LU_NOT_READY_NOTIFY_REQUIRED
+				case 0x14: // LU_NOT_READY_SPACE_ALLOCATION_IN_PROGRESS
+				case 0x1A: // LU_NOT_READY_START_STOP_UNIT_COMMAND_IN_PROGRESS
+				case 0x1B: // LU_NOT_READY_SANITIZE_IN_PROGRESS
+				case 0x1D: // LU_NOT_READY_CONFIG_IN_PROGRESS
+					return SCSI_SENSE_RET_RETRY;
+				default:
+					return SCSI_SENSE_RET_FAILURE;
+			}
+		}
+		return SCSI_SENSE_RET_FAILURE;
 	}
 
-	// TODO: any other sense results to take action on?
-	return SCSI_SENSE_RET_RETRY;
+	if (sense_key == SENSE_KEY_MEDIUM_ERROR)
+	{
+		switch (asc)
+		{
+			case 0x11: // UNRECOVERED_READ_ERROR
+			case 0x13: // ADDRESS_MARK_NOT_FOUND_FOR_DATA_FIELD
+			case 0x14: // RECORDED_ENTITY_NOT_FOUND
+				return SCSI_SENSE_RET_FAILURE;
+			default:
+				return SCSI_SENSE_RET_RETRY;
+		}
+	}
+
+	if (sense_key == SENSE_KEY_ILLEGAL_REQUEST)
+	{
+		// flash media may not support START_STOP, treat this as success
+		if (original_cmd == SCSI_START_STOP)
+			return SCSI_SENSE_RET_SUCCEEDED;
+		
+		// TODO: if original_cmd == READ_10 || WRITE_10 && asc == 0x20 && ascq == 0x00
+		// switch to using READ_6/WRITE_6?
+		return SCSI_SENSE_RET_FAILURE;
+	}
+
+	if (sense_key == SENSE_KEY_UNIT_ATTENTION)
+		return SCSI_SENSE_RET_RETRY;
+	
+	if (sense_key == SENSE_KEY_ABORTED_COMMAND)
+	{
+		// ID_CRC_OR_ECC_ERROR
+		if (asc == 0x10)
+			return SCSI_SENSE_RET_SUCCEEDED;
+
+		// INSUFFICIENT_TIME_FOR_OPERATION
+		if (asc == 0x2E)
+			return SCSI_SENSE_RET_FAILURE;
+
+		return SCSI_SENSE_RET_RETRY;
+	}
+
+	if (sense_key == SENSE_KEY_COMPLETED)
+	{
+		// DATA_CURRENTLY_UNAVAILABLE
+		if (asc == 0x55 && ascq == 0x0A)
+			return SCSI_SENSE_RET_FAILURE;
+
+		return SCSI_SENSE_RET_SUCCEEDED;
+	}
+
+	return SCSI_SENSE_RET_FAILURE;
 }
 
 static u8 __cmd_and_autosense(important_storage_data *dev, int lun, u8 *buffer, u32 len, u8 *cb, u8 cbLen, u8 write, u32 *_dataResidue, u32 timeout)
