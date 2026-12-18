@@ -430,6 +430,10 @@ static u32 SlippiHandlerThread(void *arg)
 			memReadPos += wrote;
 			writtenByteCount += wrote;
 
+			// break on short write, this means the drive is full
+			if (wrote < reader.lastReadResult.bytesRead)
+				break;
+
 			if (replaysLED)
 				flashLED();
 		}
