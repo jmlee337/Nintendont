@@ -33,9 +33,6 @@ distribution.
 #include "usbstorage.h"
 #include "usb.h"
 
-#define ROUNDDOWN32(v)				(((u32)(v)-0x1f)&~0x1f)
-
-#define	HEAP_SIZE					(18*1024)
 #define	TAG_START					0x0BADC0DE
 
 #define	CBW_SIZE					31
@@ -58,12 +55,6 @@ distribution.
 #define	SCSI_SENSE_REPLY_SIZE		18
 
 #define	USB_CLASS_MASS_STORAGE		0x08
-#define	MASS_STORAGE_RBC_COMMANDS		0x01
-#define	MASS_STORAGE_ATA_COMMANDS		0x02
-#define	MASS_STORAGE_QIC_COMMANDS		0x03
-#define	MASS_STORAGE_UFI_COMMANDS		0x04
-#define	MASS_STORAGE_SFF8070_COMMANDS	0x05
-#define	MASS_STORAGE_SCSI_COMMANDS		0x06
 #define	MASS_STORAGE_BULK_ONLY		0x50
 
 #define USBSTORAGE_GET_MAX_LUN		0xFE
@@ -71,13 +62,7 @@ distribution.
 
 #define	USB_ENDPOINT_BULK			0x02
 
-#define USBSTORAGE_CYCLE_RETRIES	3
-
-#define INVALID_LUN					-2
-
 #define MAX_TRANSFER_SIZE_V5		(16*1024)
-
-#define DEVLIST_MAXSIZE				8
 
 #define GETDEVPARAMS_DESC_OFFSET	20
 #define GETDEVPARAMS_OUT_SIZE		0xC0
