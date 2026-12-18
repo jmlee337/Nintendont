@@ -444,7 +444,7 @@ static u8 __request_sense(important_storage_data *dev, int lun, u32 timeout, u8 
 {
 	if (TimerDiffMs(timeout) >= TIMEOUT_MS)
 		return SCSI_SENSE_RET_FAILURE;
-	u8 sense_cmd[] = {SCSI_REQUEST_SENSE, lun << 5, 0, 0, SCSI_SENSE_REPLY_SIZE, 0};
+	u8 sense_cmd[] = {SCSI_REQUEST_SENSE, 0, 0, 0, SCSI_SENSE_REPLY_SIZE, 0};
 	u8 sense_response[SCSI_SENSE_REPLY_SIZE];
 	memset(sense_response, 0, SCSI_SENSE_REPLY_SIZE);
 	if (!__cycle(dev, lun, sense_response, SCSI_SENSE_REPLY_SIZE, sense_cmd, 6, 0, NULL, NULL))
@@ -468,7 +468,7 @@ static u8 __request_sense(important_storage_data *dev, int lun, u32 timeout, u8 
 			// LU_NOT_READY_INITIALIZING_COMMAND_REQUIRED
 			if (ascq == 0x02)
 			{
-				u8 start_stop_cmd[] = {SCSI_START_STOP, lun << 5, 0, 0, 1, 0};
+				u8 start_stop_cmd[] = {SCSI_START_STOP, 0, 0, 0, 1, 0};
 				u8 scsi_cmd_ret = SCSI_CMD_RET_RETRY;
 
 				// linux kernel just tries just twice so let's do that.
@@ -593,7 +593,7 @@ bool USBStorage_ReadSectors(u32 sector, u32 numSectors, void *buffer)
 	u32 length = numSectors * __mounted_device.sector_size;
 	u8 cmd[] = {
 		SCSI_READ_10,
-		__mounted_device.lun << 5,
+		0,
 		sector >> 24,
 		sector >> 16,
 		sector >>  8,
@@ -633,7 +633,7 @@ bool USBStorage_WriteSectors(u32 sector, u32 numSectors, const void *buffer)
 	u32 length = numSectors * __mounted_device.sector_size;
 	u8 cmd[] = {
 		SCSI_WRITE_10,
-		__mounted_device.lun << 5,
+		0,
 		sector >> 24,
 		sector >> 16,
 		sector >> 8,
@@ -737,7 +737,7 @@ static bool __setValidLun(important_storage_data *dev, int max_lun)
 			if (scsi_cmd_ret == SCSI_CMD_RET_RETRY)
 				continue;
 
-			u8 inquiry_cmd[] = {SCSI_INQUIRY, lun << 5,0,0,36,0};
+			u8 inquiry_cmd[] = {SCSI_INQUIRY, 0, 0, 0, 36, 0};
 			memset(inquiry_response, 0, 36);
 			scsi_cmd_ret = __cmd_and_autosense(dev, lun, inquiry_response, 36, inquiry_cmd, 6, 0, NULL, timeout);
 			if (scsi_cmd_ret == SCSI_CMD_RET_FAILURE)
@@ -760,7 +760,7 @@ static bool __setValidLun(important_storage_data *dev, int max_lun)
 	u32 read_capacity_response[2];
 	while(true)
 	{
-		u8 read_capacity_cmd[10] = {SCSI_READ_CAPACITY, lun << 5, 0, 0, 0, 0, 0, 0, 0, 0};
+		u8 read_capacity_cmd[10] = {SCSI_READ_CAPACITY, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 		memset(read_capacity_response, 0, 8);
 		scsi_cmd_ret = __cmd_and_autosense(dev, lun, (u8*)read_capacity_response, 8, read_capacity_cmd, 10, 0, NULL, timeout);
 		if (scsi_cmd_ret == SCSI_CMD_RET_FAILURE)
