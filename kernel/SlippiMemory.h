@@ -55,6 +55,12 @@ void SlippiMemoryInit();
 
 void SlippiMemoryWrite(const u8 *buf, u32 len);
 
+// true if currently in a game
+bool SlippiInGame();
+
+// the given readPos is valid if it's not too far behind current
+bool SlippiReadPosValid(u64 readPos);
+
 // The same game object should be passed to this function every call. This function
 // will always read full payloads into the buffer, partial payloads will not be loaded
 SlpMemError SlippiMemoryRead(SlpGameReader *reader, u8 *buf, u32 bufLen, u64 readPos);

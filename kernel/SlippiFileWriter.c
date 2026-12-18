@@ -26,22 +26,25 @@ static u32 Slippi_Thread;
 extern char __slippi_stack_addr, __slippi_stack_size;
 
 // File writing stuff
-extern u8 wifi_mac_address[6]; // Used to identify replays
+extern u8 wifi_mac_address[6]; // Used to identify replays, initialized externally
 
 // File object
 FIL currentFile;
 
 // vars for metadata generation
-u32 gameStartTime;
+u32 gameStartTime = 0;
 
 // timer for drive led
-u32 driveTimer;
+u32 driveTimer = 0;
 
 // flag for drive led timer
-bool driveTimerSet;
+bool driveTimerSet = false;
 
 // replays LED setting
 bool replaysLED;
+
+// File name
+char currentFileName[50];
 
 extern FATFS *devices[2];
 
@@ -49,6 +52,7 @@ void SlippiFileWriterInit(bool led)
 {
 	replaysLED = led;
 
+	currentFileName[0] = '\0';
 	Slippi_Thread = do_thread_create(
 		SlippiHandlerThread,
 		((u32 *)&__slippi_stack_addr),
@@ -102,17 +106,15 @@ static char *generateFileName()
 
 	// std::string str(&dateTimeBuf[0]);
 	// return StringFromFormat("Slippi/Game_%s.slp", str.c_str());
-
-	static char pathStr[50];
 	struct tm *tmp = gmtime(&gameStartTime);
 
 	_sprintf(
-		&pathStr[0], "/Slippi/Game_%02X%02X%02X%02X%02X%02X_%04d%02d%02dT%02d%02d%02d.slp",
+		&currentFileName[0], "/Slippi/Game_%02X%02X%02X%02X%02X%02X_%04d%02d%02dT%02d%02d%02d.slp",
 		wifi_mac_address[0], wifi_mac_address[1], wifi_mac_address[2], wifi_mac_address[3],
 		wifi_mac_address[4], wifi_mac_address[5], tmp->tm_year + 1900, tmp->tm_mon + 1,
 		tmp->tm_mday, tmp->tm_hour, tmp->tm_min, tmp->tm_sec);
 
-	return pathStr;
+	return currentFileName;
 }
 
 static FRESULT writeHeader(FIL *file)
@@ -223,7 +225,6 @@ static u32 SlippiHandlerThread(void *arg)
 	driveTimerSet = false;
 
 	bool currentFileOpen = false;
-	bool currentFileValid = false;
 	const bool use_usb = ConfigGetUseUSB() != 1;
 	
 	// used only for USB
@@ -248,8 +249,6 @@ static u32 SlippiHandlerThread(void *arg)
 					f_mount_char(NULL, "usb:", 1);
 				}
 
-				currentFileOpen = false;
-				currentFileValid = false;
 				mounted = false;
 				continue;
 			}
@@ -270,19 +269,29 @@ static u32 SlippiHandlerThread(void *arg)
 					continue;
 				}
 
-				// ignore anything already in the buffer. users should not expect to record a
-				// game if the usb device is inserted after game start.
-				memReadPos = SlippiRestoreReadPos();
+				// maybe restore open file
+				// this can happen when recovering from read_write_seek_error
+				// or physical/electrical disconnect reconnect mid-game
+				if (
+					!currentFileOpen
+					|| !SlippiReadPosValid(memReadPos)
+					|| f_open_secondary_drive(&currentFile, currentFileName, FA_WRITE | FA_READ) != FR_OK)
+				{
+					// did not restore open file, ignore anything already in the buffer
+					// users should not expect to record a game if the usb drive is
+					// first inserted after game start.
+					memReadPos = SlippiRestoreReadPos();
+					currentFileOpen = false;
+				}
+
 				mounted = true;
+				if (replaysLED)
+					flashLED();
 			}
 			if (!mounted)
 				continue;
 		}
 
-		// TODO: we need a recovery procedure for FRESULT != FR_OK:
-		// - close file (may also fail)
-		// - remount volume
-		// - reopen file
 		while (1)
 		{
 			// Read from memory and write to file
@@ -290,75 +299,82 @@ static u32 SlippiHandlerThread(void *arg)
 			if (err)
 			{
 				// all possible errors render the current file incompletable, so let's jump ahead
-				currentFileValid = false;
 				memReadPos = SlippiRestoreReadPos();
 				if (currentFileOpen)
 				{
-					FRESULT closeResult = f_close(&currentFile);
-					if (closeResult != FR_OK)
-					{
-						dbgprintf("Slippi: failed to close incompletable file, errno: %d\r\n", closeResult);
-					}
-					else
-					{
-						currentFileOpen = false;
-					}
+					// just best effort close as the file is unusable
+					f_close(&currentFile);
+					currentFileOpen = false;
 				}
 				break;
 			}
 
-			if (reader.lastReadResult.bytesAvailable < READ_BUF_SIZE && !(currentFileValid && reader.lastReadResult.isGameEnd))
+			if (reader.lastReadResult.bytesAvailable == 0)
 			{
-				if (replaysLED)
+				// not in game or paused
+				// flash if not in game or in game and writing current game
+				if (replaysLED && (!SlippiInGame() || currentFileOpen))
 					flashLED();
 				break;
 			}
 
+			// only write if we have enough data or it's the end of the game
+			bool needToEndGame = currentFileOpen && reader.lastReadResult.isGameEnd;
+			if (reader.lastReadResult.bytesAvailable < READ_BUF_SIZE && !needToEndGame)
+			{
+				// waiting for more data to arrive
+				// flash if writing current game
+				if (replaysLED && currentFileOpen)
+					flashLED();
+				break;
+			}
+
+			// data includes a game start event: set up a new file then write as
+			// normal because we at least have the SLP_CMD_RECEIVE_COMMANDS payload
 			if (reader.lastReadResult.isNewGame)
 			{
-				currentFileValid = false;
 				if (currentFileOpen)
 				{
-					FRESULT closeResult = f_close(&currentFile);
-					if (closeResult != FR_OK)
-					{
-						dbgprintf("Slippi: failed to close dangling file, errno: %d\r\n", closeResult);
-						break;
-					}
+					// we can reach this if the last new game event opened the file but
+					// failed write or we missed a game end event somehow
+					// so just best effort close as we're opening a new file anyway
+					f_close(&currentFile);
 					currentFileOpen = false;
 				}
 
-				dbgprintf("Creating File...\r\n");
 				gameStartTime = GetCurrentTime();
 				char *fileName = generateFileName();
 				// Maybe can remove FA_READ since network thread doesn't share &currentFile
 				FRESULT fileOpenResult = f_open_secondary_drive(&currentFile, fileName, FA_CREATE_ALWAYS | FA_WRITE | FA_READ);
 				if (fileOpenResult != FR_OK)
 				{
+					// we have no progress to restore and no open file to close
+					// (we will open a new file next time)
 					dbgprintf("Slippi: failed to open file: %s, errno: %d\r\n", fileName, fileOpenResult);
+					break;
+				}
+				
+				FRESULT writeHeaderResult = writeHeader(&currentFile);
+				if (writeHeaderResult != FR_OK)
+				{
+					// we have no progress to restore so just best effort close
+					// (we will open a new file next time)
+					f_close(&currentFile);
+					dbgprintf("Slippi: failed to write header, errno: %d\r\n", writeHeaderResult);
 					break;
 				}
 
 				currentFileOpen = true;
 				writtenByteCount = 0;
-				
-				FRESULT writeHeaderResult = writeHeader(&currentFile);
-				if (writeHeaderResult != FR_OK)
-				{
-					dbgprintf("Slippi: failed to write header, errno: %d\r\n", writeHeaderResult);
-					break;
-				}
-
-				currentFileValid = true;
+				dbgprintf("File created\r\n");
 			}
 
-			if (!currentFileValid)
+			if (!currentFileOpen)
 			{
 				// we can reach this state if we SlippiRestoreReadPos into 
 				// the middle of a game due to usb insertion or SlpMemError
 				// skip over and don't write anything until we see the start of a new game
-				if (replaysLED)
-					flashLED();
+				// also don't flashLED so the user knows we're not recording yet
 				memReadPos += reader.lastReadResult.bytesRead;
 				continue;
 			}
@@ -368,7 +384,7 @@ static u32 SlippiHandlerThread(void *arg)
 			if (seekResult != FR_OK)
 			{
 				dbgprintf("Slippi: failed to seek before writing data, errno: %d\r\n", seekResult);
-				break;
+				goto read_write_seek_error;
 			}
 
 			UINT wrote;
@@ -376,22 +392,23 @@ static u32 SlippiHandlerThread(void *arg)
 			if (writeResult != FR_OK)
 			{
 				dbgprintf("Slippi: failed to write data, errno: %d\r\n", writeResult);
-				break;
+				goto read_write_seek_error;
 			}
 
 			if (reader.lastReadResult.isGameEnd)
 			{
-				FRESULT completeResult = completeFile(&currentFile, reader.metadata.lastFrame, writtenByteCount);
+				FRESULT completeResult =
+					completeFile(&currentFile, reader.metadata.lastFrame, writtenByteCount + wrote);
 				if (completeResult != FR_OK)
 				{
 					// error is logged in completeFile
-					break;
+					goto read_write_seek_error;
 				}
-				currentFileValid = false;
 
 				FRESULT closeResult = f_close(&currentFile);
 				if (closeResult != FR_OK)
 				{
+					// close errors don't latch so we are free to retry
 					dbgprintf("Slippi: failed to close completed file, errno: %d\r\n", closeResult);
 					break;
 				}
@@ -403,6 +420,7 @@ static u32 SlippiHandlerThread(void *arg)
 				FRESULT syncResult = f_sync(&currentFile);
 				if (syncResult != FR_OK)
 				{
+					// sync errors don't latch so we are free to retry
 					dbgprintf("Slippi: failed to sync, errno: %d\r\n", syncResult);
 					break;
 				}
@@ -411,10 +429,23 @@ static u32 SlippiHandlerThread(void *arg)
 			// only move on from this position after successful sync/close
 			memReadPos += wrote;
 			writtenByteCount += wrote;
-			
+
 			if (replaysLED)
 				flashLED();
 		}
+		continue;
+
+// f_read, f_write, and f_lseek latch any disk error and we need to re-open the
+// file to retry
+read_write_seek_error:
+
+		// best effort, this may also fail since there was already an error
+		f_close(&currentFile);
+
+		// file re-open attempt happens on mount so trigger re-mount
+		mounted = false;
+
+		// must leave currentFileOpen true to trigger re-open attempt
 	}
 
 	return 0;
