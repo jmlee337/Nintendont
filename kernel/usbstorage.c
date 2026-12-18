@@ -193,7 +193,7 @@ static void __set_tun_timer()
 	__tun_timer_set = true;
 }
 
-static s32 __usbstorage_reset(important_storage_data *dev);
+static void __usbstorage_reset(important_storage_data *dev);
 
 static s32 __send_cbw(important_storage_data *dev, u8 lun, u32 len, u8 flags, const u8 *cb, u8 cbLen)
 {
@@ -324,30 +324,49 @@ out:
 	return retval >= 0;
 }
 
+bool __has_existing_device_after_change(u32 num_attached_devices)
+{
+	int i;
+	for (i = 0; i < num_attached_devices; i++)
+		if (AttachedDevices[i].device_id == __mounted_device.usb_fd)
+			return true;
+	
+	return false;
+}
+
 // spec https://www.usb.org/sites/default/files/usbmassbulk_10.pdf
 // linux drivers/usb/storage/transport.c usb_stor_reset_common
-static s32 __usbstorage_reset(important_storage_data *dev)
+static void __usbstorage_reset(important_storage_data *dev)
 {
 	u8 bmRequestType = USB_CTRLTYPE_DIR_HOST2DEVICE | USB_CTRLTYPE_TYPE_CLASS | USB_CTRLTYPE_REC_INTERFACE;
 	s32 retval = USB_WriteCtrlMsg(dev->usb_fd, bmRequestType, USBSTORAGE_RESET, 0, dev->interface, 0, NULL);
 	if (retval < 0)
 	{
 		__set_tun_timer();
-		return retval;
+		return;
 	}
 
 	__tun_timer_set = false;
-	// TODO: can we preempt this delay and short circuit if unplug?
-	mdelay(6000);
+
+	// wait 6s, waking often to check if we should return early 
+	int i;
+	for (i = 0; i < 60; i++)
+	{
+		// we can get a sneak peek at GetDeviceChange result because we are
+		// blocking the Slippi thread from processing it
+		if (__slippi_thread_dirty && !__has_existing_device_after_change(venchangemsg->result))
+			return;
+
+		// same as SlippiFileWriter.c THREAD_CYCLE_TIME_MS
+		mdelay(100);
+	}
 
 
-	// always do both, return failure retval if any
-	retval = USB_ClearHalt(dev->usb_fd, dev->ep_in);
-	u32 retval2 = USB_ClearHalt(dev->usb_fd, dev->ep_out);
-	if (retval >= 0)
-		retval = retval2;
+	// always try both
+	USB_ClearHalt(dev->usb_fd, dev->ep_in);
+	USB_ClearHalt(dev->usb_fd, dev->ep_out);
 	__set_tun_timer();
-	return retval;
+	return;
 }
 
 void USBStorage_Open()
@@ -780,9 +799,7 @@ static bool __setValidLun(important_storage_data *dev, int max_lun)
 // see libogc/usbstorage.c: __usbstorage_IsInserted
 bool __has_device_after_change()
 {
-	int i;
 	u32 num_attached_devices = venchangemsg->result;
-
 	if (num_attached_devices == 0)
 	{
 		__mounted = false;
@@ -792,15 +809,13 @@ bool __has_device_after_change()
 	// If already have a device, return if it's still present
 	if (__mounted)
 	{
-		for (i = 0; i < num_attached_devices; i++)
-		{
-			if (AttachedDevices[i].device_id == __mounted_device.usb_fd) {
-				return true;
-			}
-		}
+		if (__has_existing_device_after_change(num_attached_devices))
+			return true;
+
 		__mounted = false;
 	}
 
+	int i;
 	s32 suspend_resume_buf[8] ALIGNED(32);
 	memset(suspend_resume_buf, 0, sizeof(s32) * 8);
 	u32 get_dev_params_in[8] ALIGNED(32);
