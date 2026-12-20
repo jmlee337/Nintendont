@@ -268,7 +268,10 @@ static bool __cycle(important_storage_data *dev, u8 lun, u8 *buffer, u32 len, u8
 
 	retval = __send_cbw(dev, lun, len, (write ? CBW_OUT:CBW_IN), cb, cbLen);
 	if (retval < 0)
+	{
+		dbgprintf("__cycle CBW error: %d\n", retval);
 		goto out;
+	}
 
 	// linux kernel inserts a delay here for a very small handful of devices
 	// (US_FL_GO_SLOW) in my opinion it's not worth tracking their list
@@ -292,9 +295,16 @@ static bool __cycle(important_storage_data *dev, u8 lun, u8 *buffer, u32 len, u8
 		else if (retval >= 0)
 			break;
 	}
-	// retval < 0 *might* mean STALL so let's try clear halt
-	if (retval < 0 && USB_ClearHalt(dev->usb_fd, ep) < 0)
-		goto out;
+	if (retval < 0)
+	{
+		dbgprintf("__cycle Data error: %d\n", retval);
+		// retval < 0 *might* mean STALL so let's try clear halt
+		if (USB_ClearHalt(dev->usb_fd, ep) < 0)
+		{
+			dbgprintf("__cycle clear halt error: %d after Data error\n", retval);
+			goto out;
+		}
+	}
 
 	retval = __read_csw(dev, &status, &dataResidue, &cswActualLength);
 
@@ -302,16 +312,25 @@ static bool __cycle(important_storage_data *dev, u8 lun, u8 *buffer, u32 len, u8
 	// their data transfers.  Such packets show up as 0-length CSWs. If we
 	// encounter such a thing, try to read the CSW again.
 	// linux drivers/usb/storage/transport.c usb_stor_Bulk_transport
-	if (retval == USBSTORAGE_ESHORTWRITE && cswActualLength == 0)
+	if (retval == USBSTORAGE_ESHORTREAD && cswActualLength == 0)
+	{
+		dbgprintf("__cycle retrying CSW short read\n");
 		retval = __read_csw(dev, &status, &dataResidue, NULL);
+	}
 	
 	if (retval < 0)
 	{
+		dbgprintf("__cycle CSW error: %d\n", retval);
 		// again, retval < 0 *might* mean STALL so let's try clear halt
 		if (USB_ClearHalt(dev->usb_fd, dev->ep_in) < 0)
+		{
+			dbgprintf("__cycle clear halt error: %d after CSW error\n", retval);
 			goto out;
+		}
 
 		retval = __read_csw(dev, &status, &dataResidue, NULL);
+		if (retval < 0)
+			dbgprintf("__cycle 2nd CSW error: %d\n", retval);
 	}
 
 	if(_status != NULL)
