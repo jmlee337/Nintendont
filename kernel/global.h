@@ -318,15 +318,14 @@ static inline u32 TicksToMs(u32 time)
 static inline u32 TimerDiffTicks(u32 time)
 {
 	u32 curtime = read32(HW_TIMER);
-	if(time > curtime) return UINT_MAX; //wrapped, return UINT_MAX to reset
+	if(time > curtime) return UINT_MAX - time + curtime; //wrapped
 	return curtime - time;
 }
 
 static inline u32 TimerDiffSeconds(u32 time)
 {
-	u32 curtime = read32(HW_TIMER);
-	if(time > curtime) return UINT_MAX; //wrapped, return UINT_MAX to reset
-	return TicksToSecs(curtime - time);
+	u32 diff = TimerDiffTicks(time);
+	return TicksToSecs(diff);
 }
 
 static inline u32 TimerDiffMs(u32 time)

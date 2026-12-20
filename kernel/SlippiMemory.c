@@ -81,6 +81,16 @@ void SlippiMemoryWrite(const u8 *buf, u32 len)
 	SlipMemCursor += len;
 }
 
+bool SlippiInGame()
+{
+	return gameState.inGame;
+}
+
+bool SlippiReadPosValid(u64 readPos)
+{
+	u64 posDiff = SlipMemCursor - readPos;
+	return posDiff < SLIPMEM_SIZE;
+}
 
 /* SlippiMemoryRead()
  * Consume some data from the circular buffer.

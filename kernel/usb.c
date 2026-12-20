@@ -134,6 +134,12 @@ s32 USB_Deinitialize()
 	return IPC_OK;
 }
 
+s32 USB_ClearHalt(s32 fd, u8 endpoint)
+{
+	u8 bmRequestType = USB_CTRLTYPE_DIR_HOST2DEVICE | USB_CTRLTYPE_TYPE_STANDARD | USB_CTRLTYPE_REC_ENDPOINT;
+	return __usb_control_message(fd, bmRequestType, USB_REQ_CLEARFEATURE, USB_FEATURE_ENDPOINT_HALT, endpoint, 0, NULL);
+}
+
 s32 USB_ReadIntrMsg(s32 fd,u8 bEndpoint,u16 wLength,void *rpData)
 {
 	return __usb_interrupt_bulk_message(fd,USBV5_IOCTL_INTRMSG,bEndpoint,wLength,rpData);
@@ -151,7 +157,10 @@ s32 USB_ReadBlkMsg(s32 fd,u8 bEndpoint,u16 wLength,void *rpData)
 
 s32 USB_WriteBlkMsg(s32 fd,u8 bEndpoint,u16 wLength,void *rpData)
 {
-	return __usb_interrupt_bulk_message(fd,USBV5_IOCTL_BULKMSG,bEndpoint,wLength,rpData);
+	s32 retval = __usb_interrupt_bulk_message(fd,USBV5_IOCTL_BULKMSG,bEndpoint,wLength,rpData);
+	if (retval < 0)
+		USB_ClearHalt(fd, bEndpoint);
+	return retval;
 }
 
 s32 USB_ReadCtrlMsg(s32 fd,u8 bmRequestType,u8 bmRequest,u16 wValue,u16 wIndex,u16 wLength,void *rpData)
@@ -162,19 +171,4 @@ s32 USB_ReadCtrlMsg(s32 fd,u8 bmRequestType,u8 bmRequest,u16 wValue,u16 wIndex,u
 s32 USB_WriteCtrlMsg(s32 fd,u8 bmRequestType,u8 bmRequest,u16 wValue,u16 wIndex,u16 wLength,void *rpData)
 {
 	return __usb_control_message(fd,bmRequestType,bmRequest,wValue,wIndex,wLength,rpData);
-}
-
-s32 USB_ClearHalt(s32 device_id, u8 endpoint)
-{
-	s32 ret;
-
-	s32 *buf = (s32*)malloca(32,32);
-	if (buf==NULL) return IPC_ENOMEM;
-
-	buf[0] = device_id;
-	buf[2] = endpoint;
-	ret = IOS_Ioctl(ven_fd, USBV5_IOCTL_CANCELENDPOINT, buf, 32, NULL, 0);
-	free(buf);
-
-	return ret;
 }
